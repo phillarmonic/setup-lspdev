@@ -1,0 +1,325 @@
+name: Test Setup lspdev Action
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'action.yml'
+      - '.github/workflows/test-action.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'action.yml'
+      - '.github/workflows/test-action.yml'
+  workflow_dispatch:
+
+jobs:
+  test-platforms:
+    name: Test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Test setup lspdev (latest)
+        uses: ./
+        id: setup-latest
+        with:
+          version: 'latest'
+
+      - name: Verify lspdev installation
+        shell: bash
+        run: |
+          echo "Testing lspdev installation..."
+
+          if ! command -v lspdev >/dev/null 2>&1; then
+            echo "lspdev not found in PATH"
+            exit 1
+          fi
+
+          echo "lspdev found in PATH"
+          lspdev version
+
+          echo "Action outputs:"
+          echo "  Version: ${{ steps.setup-latest.outputs.version }}"
+          echo "  Path: ${{ steps.setup-latest.outputs.path }}"
+          echo "  Cache hit: ${{ steps.setup-latest.outputs.cache-hit }}"
+
+          requested_version="${{ steps.setup-latest.outputs.version }}"
+          reported_version=$(lspdev --format json version | jq -r '.result.version')
+          if [[ "$reported_version" != "$requested_version" ]]; then
+            echo "Reported version $reported_version does not match requested $requested_version"
+            exit 1
+          fi
+
+          snapshot_schema=$(lspdev --format json version | jq -r '.result.snapshot_schema')
+          if [[ "$snapshot_schema" != "1" ]]; then
+            echo "Unexpected snapshot schema: $snapshot_schema"
+            exit 1
+          fi
+
+          lspdev --help >/dev/null
+          echo "lspdev --help works"
+
+      - name: Verify exit classes
+        shell: bash
+        run: |
+          # A server that cannot be started is connection class (10), not a crash.
+          set +e
+          lspdev --format json inspect -- ./missing-server >/dev/null 2>&1
+          code=$?
+          set -e
+
+          echo "inspect against a missing server exited $code"
+          if [[ "$code" != "10" ]]; then
+            echo "Expected exit class 10 for a server that cannot be started"
+            exit 1
+          fi
+
+  test-versions:
+    name: Test version ${{ matrix.version }} on Ubuntu
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['v0.1.0', 'latest']
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Test setup lspdev (${{ matrix.version }})
+        uses: ./
+        id: setup-version
+        with:
+          version: ${{ matrix.version }}
+
+      - name: Verify installation
+        run: |
+          echo "Testing lspdev ${{ matrix.version }}..."
+          lspdev version
+
+          requested="${{ matrix.version }}"
+          expected="${requested#v}"
+          resolved="${{ steps.setup-version.outputs.version }}"
+          echo "Resolved $requested to $resolved"
+
+          if [[ "$requested" != "latest" && "$resolved" != "$expected" ]]; then
+            echo "Expected $expected, got $resolved"
+            exit 1
+          fi
+
+  test-version-prefix:
+    name: Test version prefix resolution
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Test setup lspdev (v0)
+        uses: ./
+        id: setup-prefix
+        with:
+          version: 'v0'
+
+      - name: Verify prefix resolution
+        run: |
+          resolved="${{ steps.setup-prefix.outputs.version }}"
+          echo "Resolved v0 to $resolved"
+
+          if [[ ! "$resolved" =~ ^0\.[0-9]+\.[0-9]+$ ]]; then
+            echo "v0 did not resolve to a 0.x.y release"
+            exit 1
+          fi
+
+          lspdev version
+
+  test-caching:
+    name: Test caching functionality
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: First installation (should download)
+        uses: ./
+        id: first-install
+        with:
+          version: 'latest'
+          cache: 'true'
+
+      - name: Verify first installation
+        run: |
+          echo "First install cache hit: ${{ steps.first-install.outputs.cache-hit }}"
+          lspdev version
+
+      - name: Second installation (should use the local cache)
+        uses: ./
+        id: second-install
+        with:
+          version: 'latest'
+          cache: 'true'
+
+      - name: Verify the second installation reused the binary
+        run: |
+          echo "Second install cache hit: ${{ steps.second-install.outputs.cache-hit }}"
+          lspdev version
+
+          first_path="${{ steps.first-install.outputs.path }}"
+          second_path="${{ steps.second-install.outputs.path }}"
+          if [[ "$first_path" != "$second_path" ]]; then
+            echo "Second installation moved the binary: $first_path -> $second_path"
+            exit 1
+          fi
+
+          # Note: cache-hit can stay false on the first run of a repository because
+          # GitHub Actions saves the cache at the end of the job.
+
+  test-no-cache:
+    name: Test without caching
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install without cache
+        uses: ./
+        id: no-cache
+        with:
+          version: 'latest'
+          cache: 'false'
+
+      - name: Verify installation
+        run: |
+          echo "Cache disabled - cache hit: ${{ steps.no-cache.outputs.cache-hit }}"
+          lspdev version
+          echo "No-cache test passed"
+
+  test-custom-token:
+    name: Test with custom token
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install with custom token
+        uses: ./
+        id: custom-token
+        with:
+          version: 'latest'
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify installation
+        run: |
+          lspdev version
+          echo "Custom token test passed"
+
+  integration-test:
+    name: Integration test with real lspdev commands
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup lspdev
+        uses: ./
+        id: setup
+        with:
+          version: 'latest'
+
+      - name: Check identity
+        run: |
+          installed="${{ steps.setup.outputs.version }}"
+          echo "Installed lspdev $installed"
+
+          lspdev version
+          lspdev --format json version
+
+          ok=$(lspdev --format json version | jq -r '.ok')
+          if [[ "$ok" != "true" ]]; then
+            echo "version envelope is not ok"
+            exit 1
+          fi
+
+          # The release archive is built for linux/amd64 on this runner.
+          goos=$(lspdev --format json version | jq -r '.result.goos')
+          goarch=$(lspdev --format json version | jq -r '.result.goarch')
+          if [[ "$goos" != "linux" || "$goarch" != "amd64" ]]; then
+            echo "Unexpected target reported by the binary: $goos/$goarch"
+            exit 1
+          fi
+
+      - name: Check the rule catalog answers
+        run: |
+          spec=$(lspdev --format json rules --spec 3.18 | jq -r '.result.spec')
+          if [[ "$spec" != "3.18" ]]; then
+            echo "rules answered for spec $spec, expected 3.18"
+            exit 1
+          fi
+
+          count=$(lspdev --format json rules --spec 3.18 | jq -r '.result.rules | length')
+          echo "3.18 rules: $count"
+          if [[ "$count" -lt 1 ]]; then
+            echo "rules returned an empty catalog"
+            exit 1
+          fi
+
+      - name: Check that usage errors stay in class 2
+        run: |
+          set +e
+          lspdev --format json nope >/dev/null 2>&1
+          code=$?
+          set -e
+
+          echo "unknown command exited $code"
+          if [[ "$code" != "2" ]]; then
+            echo "Expected exit class 2 for an unknown command"
+            exit 1
+          fi
+
+  summary:
+    name: Test Summary
+    needs: [test-platforms, test-versions, test-version-prefix, test-caching, test-no-cache, test-custom-token, integration-test]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Test Results Summary
+        run: |
+          echo "## Test Results Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          results=(
+            "test-platforms:${{ needs.test-platforms.result }}"
+            "test-versions:${{ needs.test-versions.result }}"
+            "test-version-prefix:${{ needs.test-version-prefix.result }}"
+            "test-caching:${{ needs.test-caching.result }}"
+            "test-no-cache:${{ needs.test-no-cache.result }}"
+            "test-custom-token:${{ needs.test-custom-token.result }}"
+            "integration-test:${{ needs.integration-test.result }}"
+          )
+
+          for entry in "${results[@]}"; do
+            name="${entry%%:*}"
+            result="${entry##*:}"
+            if [[ "$result" == "success" ]]; then
+              echo "$name: PASSED" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "$name: FAILED ($result)" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Setup lspdev GitHub Action testing completed." >> $GITHUB_STEP_SUMMARY
